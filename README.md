@@ -128,6 +128,19 @@ cd PanAnnoGraph
 
 No additional Python packages required — only standard library modules (`sqlite3`, `bisect`, `collections`, `re`).
 
+The pipeline scripts are in the `src/` directory:
+
+```
+src/
+├── 1_gfa_to_bed.py               <- Step 1: GFA → node DB + BED files
+├── 2_aggregate_gene_coverage.py  <- Step 3: coverage + identity per gene
+└── 3_project_to_reference.py     <- Step 4: project genes to reference coords
+
+panannograph.sh                   <- main pipeline script
+run_panannograph.sbatch           <- SLURM submit script for Pawsey/Setonix
+samples.tsv                       <- sample list
+```
+
 ---
 
 ## Input files
@@ -166,20 +179,66 @@ Standard GFF3 format with a `gene -> mRNA -> exon/CDS` hierarchy. The chromosome
 
 ### Basic run
 
-```bash
-# load required modules (Pawsey/Setonix example)
-module load bedtools/2.30.0--h468198e_3
-module load parallel
-module load gffcompare/0.12.9
+**On Pawsey/Setonix (recommended):**
 
-bash run_pangenome_annotation.sh \
+```bash
+# edit paths in run_panannograph.sbatch then submit
+sbatch run_panannograph.sbatch
+```
+
+**Locally:**
+
+```bash
+module load bedtools/2.30.0--h468198e_3
+module load parallel/20240822
+export PATH=/path/to/gffcompare-0.12.10.Linux_x86_64:${PATH}
+
+bash panannograph.sh \
     --gfa         /path/to/bnapus.gfa.gz \
     --samples_tsv samples.tsv \
     --outdir      results/ \
-    --scripts_dir scripts/ \
+    --scripts_dir src/ \
     --coverage_on exon \
     --min_coverage 0.8 \
-    --jobs        8
+    --jobs        6
+```
+
+### SLURM submit script — `run_panannograph.sbatch`
+
+```bash
+#!/bin/bash --login
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=100GB
+#SBATCH --partition=work
+#SBATCH --time=1-00:00:00
+#SBATCH --account=pawsey1142
+#SBATCH --mail-type=ALL
+#SBATCH --export=NONE
+
+module load bedtools/2.30.0--h468198e_3
+module load parallel/20240822
+export PATH=/scratch/pawsey1142/kgagalova/pangenomes/src/gffcompare-0.12.10.Linux_x86_64:${PATH}
+
+set -euo pipefail
+
+GFA=../../../../build-pangenomes/minigraph-cactus-orig2/brassicaPangenome/final/bnapus.gfa.gz
+SAMPLES_TSV=samples.tsv
+OUTDIR=results/
+SCRIPTS_DIR=src/
+
+bash panannograph.sh \
+    --gfa          ${GFA} \
+    --samples_tsv  ${SAMPLES_TSV} \
+    --outdir       ${OUTDIR} \
+    --scripts_dir  ${SCRIPTS_DIR} \
+    --coverage_on  exon \
+    --feature      exon \
+    --level        mRNA \
+    --min_coverage 0.8 \
+    --min_identity 0.0 \
+    --jobs         6
 ```
 
 ### Resume a run (checkpoints)
@@ -195,7 +254,7 @@ ls results/checkpoints/
 # ...
 
 # relaunch — completed steps are skipped
-bash run_pangenome_annotation.sh --gfa ... --outdir results/ ...
+bash panannograph.sh --gfa ... --outdir results/ ...
 ```
 
 To force a step to rerun, delete its checkpoint:
@@ -243,7 +302,7 @@ Optional:
 
 ## Steps in detail
 
-### Step 1: BUILD_PAV_DB — `gfa_to_pav_lite2.py`
+### Step 1: BUILD_PAV_DB — `src/1_gfa_to_bed.py`
 
 Parses the GFA in two passes using a fully disk-based approach (SQLite) to keep RAM usage low even for graphs with 46M+ nodes.
 
@@ -299,7 +358,7 @@ The `-wao` flag preserves genes with zero node overlap (needed to detect `NOT_IN
 
 ---
 
-### Step 3: AGGREGATE_COVERAGE — `aggregate_gene_coverage.py`
+### Step 3: AGGREGATE_COVERAGE — `src/2_aggregate_gene_coverage.py`
 
 Aggregates node overlaps per gene to compute coverage and identity metrics.
 
@@ -327,7 +386,7 @@ Aggregates node overlaps per gene to compute coverage and identity metrics.
 
 ---
 
-### Step 4: PROJECT_TO_REFERENCE — `project_to_reference.py`
+### Step 4: PROJECT_TO_REFERENCE — `src/3_project_to_reference.py`
 
 Projects `in_graph=1` genes from assembly space to reference space using binary search (`bisect`) for O(log n) node lookup.
 
@@ -462,8 +521,8 @@ If you use PanAnnoGraph in your work, please cite:
 
 ---
 
-## Author
+## Authors
 
-Kristina K. Gagalova
+Kristina K. Gagalova, Mark Derbyshire
 Research Fellow, School of Molecular and Life Sciences, Curtin University
 kristina.gagalova@curtin.edu.au
