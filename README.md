@@ -40,7 +40,7 @@ SR:i:1+  rank>=1  Novel nodes from other assemblies
 
 ### Why this approach differs from GRAnnoT
 
-[GRAnnoT](https://github.com/MoinSebi/grannot) takes one reference annotation and projects it onto all other assemblies through the graph — a **one-to-many** approach. PanAnnoGraph takes the opposite direction: each assembly's native annotation is projected independently to a common reference coordinate space, then all annotations are merged — a **many-to-one** approach.
+[GRAnnoT](https://forge.ird.fr/diade/dynadiv/grannot/-/blob/main/GrAnnoT/grannot_help.md) takes one reference annotation and projects it onto all other assemblies through the graph — a **one-to-many** approach. PanAnnoGraph takes the opposite direction: each assembly's native annotation is projected independently to a common reference coordinate space, then all annotations are merged — a **many-to-one** approach.
 
 ```
 GRAnnoT:         reference annotation → graph nodes → target assembly coords
