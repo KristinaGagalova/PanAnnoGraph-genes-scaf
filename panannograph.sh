@@ -152,6 +152,7 @@ GFA_SCRIPT="${SCRIPTS_DIR}/1_gfa_to_bed.py"
 AGG_SCRIPT="${SCRIPTS_DIR}/2_aggregate_gene_coverage.py"
 PROJ_SCRIPT="${SCRIPTS_DIR}/3_project_to_reference.py"
 
+
 for script in "${GFA_SCRIPT}" "${AGG_SCRIPT}" "${PROJ_SCRIPT}"; do
     if [ ! -f "${script}" ]; then
         echo "ERROR: script not found: ${script}" >&2; exit 1
@@ -171,6 +172,10 @@ LOG_DIR="${OUTDIR}/logs"
 mkdir -p "${NODE_DB_DIR}" "${INTERSECT_DIR}" "${COVERAGE_DIR}" \
          "${PROJECTED_DIR}" "${GFFCOMPARE_DIR}" "${LOG_DIR}"
 
+CHECKPOINT_DIR="${OUTDIR}/checkpoints"
+mkdir -p "${CHECKPOINT_DIR}"
+
+
 # =============================================================================
 # Helper functions
 # =============================================================================
@@ -188,6 +193,11 @@ run_cmd() {
         "$@" 2>> "${logfile}" || { echo "ERROR: command failed — see ${logfile}" >&2; exit 1; }
     fi
 }
+
+# Checkpoint helpers — skip steps already completed
+is_done()   { [ -f "${CHECKPOINT_DIR}/${1}.done" ]; }
+mark_done() { echo "$(date +'%Y-%m-%d %H:%M:%S')" > "${CHECKPOINT_DIR}/${1}.done"; log "CHECKPOINT: ${1} done"; }
+skip_msg()  { log "SKIP: ${1} already complete (delete ${CHECKPOINT_DIR}/${1}.done to rerun)"; }
 
 
 
@@ -233,15 +243,19 @@ if [ "${SKIP_DB}" -eq 1 ]; then
     log "Skipping BUILD_PAV_DB — using existing DB: ${DB_PATH}"
     DB_FLAG="--db ${DB_PATH}"
 else
-    DB_FLAG=""
-    run_cmd "${LOG_DIR}/build_pav_db.log" \
-        python3 "${GFA_SCRIPT}" \
-            --gfa    "${GFA}" \
-            --outdir "${NODE_DB_DIR}" \
-            --batch  50000 \
-            ${DB_FLAG}
-    DB_PATH="${NODE_DB_DIR}/nodes.db"
-    log "Node DB built: ${DB_PATH}"
+    if is_done "build_pav_db"; then
+        skip_msg "build_pav_db"
+        DB_PATH="${NODE_DB_DIR}/nodes.db"
+    else
+        run_cmd "${LOG_DIR}/build_pav_db.log" \
+            python3 "${GFA_SCRIPT}" \
+                --gfa    "${GFA}" \
+                --outdir "${NODE_DB_DIR}" \
+                --batch  50000
+        DB_PATH="${NODE_DB_DIR}/nodes.db"
+        log "Node DB built: ${DB_PATH}"
+        mark_done "build_pav_db"
+    fi
 fi
 
 # verify node BEDs exist
@@ -276,6 +290,11 @@ intersect_one() {
     local out="${intersect_dir}/${sample}.intersect.bed"
     local log="${log_dir}/${sample}.intersect.log"
 
+    local chk="${CHECKPOINT_DIR}/intersect_${sample}.done"
+    if [ -f "${chk}" ] && [ -f "${out}" ]; then
+        echo "[$(date '+%H:%M:%S')] SKIP INTERSECT ${sample}" >&2; return 0
+    fi
+
     echo "[$(date '+%H:%M:%S')] INTERSECT ${sample}" >&2
 
     bedtools intersect \
@@ -287,6 +306,7 @@ intersect_one() {
 
     local n_lines
     n_lines=$(wc -l < "${out}")
+    echo "$(date '+%Y-%m-%d %H:%M:%S')" > "${chk}"
     echo "[$(date '+%H:%M:%S')] INTERSECT ${sample} done — ${n_lines} lines → ${out}" >&2
 }
 
@@ -335,6 +355,11 @@ aggregate_one() {
     local out="${coverage_dir}/${sample}.mrna_coverage.tsv"
     local log="${log_dir}/${sample}.aggregate.log"
 
+    local chk="${CHECKPOINT_DIR}/aggregate_${sample}.done"
+    if [ -f "${chk}" ] && [ -f "${out}" ]; then
+        echo "[$(date '+%H:%M:%S')] SKIP AGGREGATE ${sample}" >&2; return 0
+    fi
+
     echo "[$(date '+%H:%M:%S')] AGGREGATE ${sample}" >&2
 
     python3 "${agg_script}" \
@@ -346,6 +371,7 @@ aggregate_one() {
         --min_coverage "${min_coverage}" \
         2> "${log}"
 
+    echo "$(date '+%Y-%m-%d %H:%M:%S')" > "${chk}"
     echo "[$(date '+%H:%M:%S')] AGGREGATE ${sample} done → ${out}" >&2
 }
 
@@ -392,6 +418,11 @@ project_one() {
     local out="${projected_dir}/${sample}.ref_coords.gff3"
     local log="${log_dir}/${sample}.project.log"
 
+    local chk="${CHECKPOINT_DIR}/project_${sample}.done"
+    if [ -f "${chk}" ] && [ -f "${out}" ]; then
+        echo "[$(date '+%H:%M:%S')] SKIP PROJECT ${sample}" >&2; return 0
+    fi
+
     echo "[$(date '+%H:%M:%S')] PROJECT ${sample}" >&2
 
     python3 "${proj_script}" \
@@ -408,6 +439,7 @@ project_one() {
 
     local n_tx
     n_tx=$(grep -c $'\ttranscript\t' "${out}" || echo 0)
+    echo "$(date '+%Y-%m-%d %H:%M:%S')" > "${chk}"
     echo "[$(date '+%H:%M:%S')] PROJECT ${sample} done — ${n_tx} transcripts → ${out}" >&2
 }
 
@@ -449,10 +481,15 @@ log "Merging ${N_PROJECTED} projected GFFs"
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[DRY_RUN] gffcompare -o ${GFFCOMPARE_DIR}/pangenome -i ${GFF_LIST}"
 else
-    run_cmd "${LOG_DIR}/gffcompare.log" \
-        gffcompare \
-            -o "${GFFCOMPARE_DIR}/pangenome" \
-            -i "${GFF_LIST}"
+    if is_done "gffcompare"; then
+        skip_msg "gffcompare"
+    else
+        run_cmd "${LOG_DIR}/gffcompare.log" \
+            gffcompare \
+                -o "${GFFCOMPARE_DIR}/pangenome" \
+                -i "${GFF_LIST}"
+        mark_done "gffcompare"
+    fi
 fi
 
 log "gffcompare done"
@@ -471,6 +508,9 @@ PAV_OUT="${GFFCOMPARE_DIR}/pav_summary.tsv"
 TRACKING="${GFFCOMPARE_DIR}/pangenome.tracking"
 
 if [ "${DRY_RUN}" -eq 0 ]; then
+  if is_done "pav_summary"; then
+    skip_msg "pav_summary"
+  else
 python3 - "${TRACKING}" "${GFF_LIST}" "${PAV_OUT}" << 'PYEOF'
 import sys
 import os
@@ -521,6 +561,8 @@ print(f"Core        : {core:,}  ({100*core/total:.1f}%)  present in all {n_sampl
 print(f"Accessory   : {accessory:,}  ({100*accessory/total:.1f}%)  present in 2-{n_samples-1} assemblies")
 print(f"Unique      : {unique:,}  ({100*unique/total:.1f}%)  present in 1 assembly only")
 PYEOF
+    mark_done "pav_summary"
+  fi
 fi
 
 # =============================================================================
@@ -540,3 +582,4 @@ log "  Combined GTF  : ${GFFCOMPARE_DIR}/pangenome.combined.gtf"
 log "  Tracking      : ${GFFCOMPARE_DIR}/pangenome.tracking"
 log "  PAV matrix    : ${PAV_OUT}"
 log "  Pipeline log  : ${OUTDIR}/pipeline.log"
+log "  Checkpoints   : ${CHECKPOINT_DIR}/*.done  (delete to rerun a step)"
