@@ -48,4 +48,6 @@ bash panannograph.sh \
     --level        mRNA \
     --min_coverage 0.8 \
     --min_identity 0.0 \
-    --jobs         6
+    --jobs         6 \
+    --skip_db \
+    --db results/node_db/nodes.db

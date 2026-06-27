@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gfa_to_pav_lite2.py
+1_gfa_to_bed.py
 Fully disk-based GFA → segment PAV using SQLite.
 RAM usage: O(batch_size + lru_cache) only.
 
@@ -17,14 +17,14 @@ Node rank encoding (from GFA SR:i: tag):
 
 Usage:
     # Full run:
-    python3 gfa_to_pav_lite2.py --gfa bnapus.gfa --outdir output/
-    python3 gfa_to_pav_lite2.py --gfa bnapus.gfa.gz --outdir output/
+    python3 1_gfa_to_bed.py --gfa bnapus.gfa --outdir output/
+    python3 1_gfa_to_bed.py --gfa bnapus.gfa.gz --outdir output/
 
     # Reuse existing DB (skip Pass 1 + 2a/2b):
-    python3 gfa_to_pav_lite2.py --gfa bnapus.gfa --outdir output/ --db output/nodes.db
+    python3 1_gfa_to_bed.py --gfa bnapus.gfa --outdir output/ --db output/nodes.db
 
     # Subset of samples:
-    python3 gfa_to_pav_lite2.py --gfa bnapus.gfa --outdir output/ --samples westar ganganF73
+    python3 1_gfa_to_bed.py --gfa bnapus.gfa --outdir output/ --samples westar ganganF73
 """
 
 import sys
@@ -269,6 +269,10 @@ def get_node(node_id):
 presence_batch = {}
 walks_batch    = []
 
+# adjacency set — node pairs that are consecutive in any walk
+# stored as (min_id, max_id) tuples to avoid duplicates
+adjacency_pairs = set()
+
 def flush_presence(batch, samples):
     if not batch:
         return
@@ -321,6 +325,7 @@ with open_gfa(args.gfa) as fh:
 
         bed_fh     = bed_files[sample]
         cumulative = seq_start
+        prev_node_id = None
 
         for node_id, strand in parse_walk(walk_str):
             row = get_node(node_id)
@@ -350,6 +355,13 @@ with open_gfa(args.gfa) as fh:
                 presence_batch[node_id] = set()
             presence_batch[node_id].add(sample)
 
+            # record adjacency edge (consecutive nodes in walk)
+            if prev_node_id is not None:
+                a = min(prev_node_id, node_id)
+                b = max(prev_node_id, node_id)
+                adjacency_pairs.add((a, b))
+            prev_node_id = node_id
+
             if len(presence_batch) >= args.batch:
                 flush_presence(presence_batch, all_samples)
 
@@ -372,6 +384,21 @@ for fh in bed_files.values():
     fh.close()
 
 print(f"\n  {n_w:,} W lines processed", file=sys.stderr)
+
+# ============================================================
+# Write node adjacency table
+# One row per unique consecutive node pair across all walks
+# Used by NAGG step 6 for topological sort of novel loci
+# ============================================================
+adjacency_path = os.path.join(args.outdir, "node_adjacency.tsv")
+print(f"Writing node adjacency → {adjacency_path}", file=sys.stderr)
+
+with open(adjacency_path, 'w') as out:
+    out.write("node_from\tnode_to\n")
+    for a, b in sorted(adjacency_pairs):
+        out.write(f"{a}\t{b}\n")
+
+print(f"  {len(adjacency_pairs):,} unique node edges written", file=sys.stderr)
 
 # ============================================================
 # Pass 3 — segment PAV table
@@ -459,6 +486,7 @@ print(f"Outputs:", file=sys.stderr)
 print(f"  {pav_out}", file=sys.stderr)
 for s in all_samples:
     print(f"  {os.path.join(args.outdir, s)}.nodes.bed", file=sys.stderr)
+print(f"  {adjacency_path}", file=sys.stderr)
 print(f"  {db_path}", file=sys.stderr)
 print(f"    tables: nodes, presence, walks", file=sys.stderr)
 print(f"    reuse: --db {db_path}", file=sys.stderr)
