@@ -32,7 +32,7 @@ export PATH=/scratch/pawsey1142/kgagalova/pangenomes/src/gffcompare-0.12.10.Linu
 set -euo pipefail
 
 # ---- paths — edit these ----
-GFA=../../../../build-pangenomes/minigraph-cactus-orig2/brassicaPangenome/final/bnapus.gfa.gz
+GFA=../../../../build-pangenomes/minigraph-cactus-v3.5.0/cactus-snakemake-3.5.0/brassicaPangenome/final/bnapus.gfa.gz
 SAMPLES_TSV=samples.tsv
 OUTDIR=results/
 SCRIPTS_DIR=src/
