@@ -14,9 +14,8 @@ module load bedtools/2.30.0--h468198e_3
 module load parallel/20240822
 
 bash run_gene_pav.sh \
-    --nodes_db    results/node_db/nodes.db \
-    --nodes_dir   results/node_db/ \
-    --samples_tsv samples.tsv \
-    --outdir      results/gene_pav/ \
-    --scripts_dir src/ \
-    --batch_size  50000
+	--nodes_dir results/node_db/ \
+	--samples_tsv samples.tsv \
+	--outdir results/gene_pav3/ \
+	--jobs 8 \
+        --feature "exon"

@@ -2,291 +2,351 @@
 """
 gene_pav_from_segment_pav.py
 
-Generate a gene-level PAV table from PanAnnoGraph segment PAV output.
+Gene-level PAV from multiinter segment PAV + per-assembly GFF3 + nodes.bed.
 
-This is the analogue of the wheat pangenome gene PAV approach (Watkins wiki),
-adapted for Minigraph-Cactus GFA output where segment positions are known
-directly from the graph (no remapping step needed).
+Coverage-weighted PAV:
+  For each gene × assembly:
+    find all nodes overlapping the gene (via nodes.bed assembly coords)
+    look up PAV per assembly for each node (from segment_pav_all.clean.bed)
+    covered_bp[sample] += overlap_bp × PAV[sample]
+  coverage_frac = covered_bp / gene_length
+  present = coverage_frac >= min_coverage (default 0.75)
 
-Instead of:
-  GAF alignment → BED → bedtools multiinter → segment PAV
-  → bedtools intersect GFF → gene PAV
-
-We use:
-  GFA W lines → segment_pav.bed  (from 1_gfa_to_bed.py, already done)
-  → bedtools intersect GFF3      (this script orchestrates)
-  → gene_pav_from_segment_pav.py → gene PAV table
-
-The segment_pav.bed from 1_gfa_to_bed.py has columns:
-  graph_chrom  graph_start  graph_end  node_id  node_rank  n_assemblies
-  <sample1>  <sample2>  ...
-
-Because this uses Minigraph-Cactus output, only rank=0 (reference) nodes
-have linear reference coordinates — those are what we intersect with GFF3.
-Alt allele bubbles (rank=-1) have '.' coords and are excluded from intersection.
+This uses node-space multiinter (all nodes including novel) and computes
+coverage correctly using per-assembly coordinate overlaps — not node lengths.
 
 Usage:
-    # Step 1: filter segment PAV to rank=0 reference nodes only
-    # (these have valid reference coordinates for bedtools)
-    awk 'NR==1 || $5==0' segment_pav.bed > segment_pav.rank0.bed
-
-    # Step 2: sort GFF3 by coordinate
-    grep -v '^#' assembly.gff3 | awk '$3=="gene"' | sort -k1,1 -k4,4n > genes.bed
-
-    # Step 3: intersect (run separately per-assembly or all together)
-    bedtools intersect -loj -F 0.75 \\
-        -a segment_pav.rank0.bed \\
-        -b westar_genes.gff3 \\
-           ganganF73_genes.gff3 \\
-        > segment_pav_annotation.raw.bed
-
-    # Step 4: generate gene PAV
-    python3 gene_pav_from_segment_pav.py \\
-        --raw        segment_pav_annotation.raw.bed \\
-        --samples    ganganF73,no2127,quintaA,shengli3,tapidor3,westar,zheyou73,zs11 \\
-        --out        gene_pav.tsv \\
-        --out_gff    pangenome_annotation.gff3
-
-Input column layout of raw bed (after bedtools intersect -loj):
-  0:  graph_chrom
-  1:  graph_start
-  2:  graph_end
-  3:  node_id
-  4:  node_rank
-  5:  n_assemblies
-  6..6+N: per-sample PAV (0/1) for N samples
-  6+N:    GFF seqid       (or '.' if no hit)
-  6+N+1:  GFF source
-  6+N+2:  GFF feature_type
-  6+N+3:  GFF start
-  6+N+4:  GFF end
-  6+N+5:  GFF score
-  6+N+6:  GFF strand
-  6+N+7:  GFF phase
-  6+N+8:  GFF attributes
+    python3 gene_pav_from_segment_pav.py \
+        --segment_pav  segment_pav_all.clean.bed \
+        --nodes_dir    results/node_db/ \
+        --samples_tsv  samples.tsv \
+        --out          gene_pav.tsv \
+        --out_gff      pangenome_annotation.gff3 \
+        --feature      gene \
+        --min_coverage 0.75
 """
 
 import sys
 import re
+import os
 import argparse
+import bisect
 from collections import defaultdict
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--raw",     required=True,
-                    help="bedtools intersect -loj output (segment_pav_annotation.raw.bed)")
-parser.add_argument("--samples", required=True,
-                    help="Comma-separated sample names in same order as segment_pav.bed columns")
-parser.add_argument("--out",     required=True,
-                    help="Output gene PAV TSV")
-parser.add_argument("--out_gff", default=None,
-                    help="Output pangenome-wide annotation GFF3 (optional)")
-parser.add_argument("--feature", default="gene",
-                    help="GFF feature type to use (default: gene)")
-parser.add_argument("--min_overlap", type=float, default=0.75,
-                    help="Min overlap fraction passed to bedtools -F (informational only, default: 0.75)")
+parser.add_argument("--segment_pav",  required=True,
+                    help="segment_pav_all.clean.bed from multiinter")
+parser.add_argument("--nodes_dir",    required=True,
+                    help="directory with <sample>.nodes.bed files")
+parser.add_argument("--samples_tsv",  required=True,
+                    help="CSV/TSV: sample_name,gff3_path")
+parser.add_argument("--out",          required=True,
+                    help="output gene PAV TSV")
+parser.add_argument("--out_gff",      default=None,
+                    help="output pangenome-wide annotation GFF3")
+parser.add_argument("--feature",      default="gene",
+                    help="GFF3 feature type (default: gene)")
+parser.add_argument("--min_coverage", type=float, default=0.75,
+                    help="min coverage fraction to call gene present (default: 0.75)")
 args = parser.parse_args()
 
-SAMPLES = args.samples.split(',')
-N       = len(SAMPLES)
-
-# column offsets in the raw intersect file
-# cols 0..5 = segment PAV fixed columns
-# cols 6..6+N-1 = per-sample PAV values
-# cols 6+N onwards = GFF columns appended by bedtools
-GFF_SEQID_COL   = 6 + N        # GFF col 1 (seqid)
-GFF_SOURCE_COL  = 6 + N + 1
-GFF_FEAT_COL    = 6 + N + 2    # GFF col 3 (feature type)
-GFF_START_COL   = 6 + N + 3
-GFF_END_COL     = 6 + N + 4
-GFF_SCORE_COL   = 6 + N + 5
-GFF_STRAND_COL  = 6 + N + 6
-GFF_PHASE_COL   = 6 + N + 7
-GFF_ATTR_COL    = 6 + N + 8
-EXPECTED_COLS   = 6 + N + 9
-
-print(f"Samples ({N}): {', '.join(SAMPLES)}", file=sys.stderr)
-print(f"Expected columns per row: {EXPECTED_COLS}", file=sys.stderr)
+MIN_COV = args.min_coverage
 
 
-def parse_attr(attr_string, key):
-    m = re.search(r'(?:^|;)' + re.escape(key) + r'=([^;]+)', attr_string)
+def parse_attr(s, key):
+    m = re.search(r'(?:^|;)' + re.escape(key) + r'=([^;]+)', s)
     return m.group(1) if m else None
 
 
-# ============================================================
-# Read raw intersect file
-# For each gene, take the MAX PAV value across all overlapping
-# segment PAV rows (same logic as wheat PDF gene_pav_from_raw.py)
-# ============================================================
+# =============================================================================
+# Parse samples TSV/CSV
+# =============================================================================
+samples     = []
+sample_gffs = {}
 
-# gene_pav[gene_id] = list of N ints (0/1), one per sample
-gene_pav  = defaultdict(lambda: [0] * N)
-gene_meta = {}   # gene_id → {seqid, start, end, source, strand, phase, attributes}
+with open(args.samples_tsv) as fh:
+    for line in fh:
+        line = line.rstrip('\n')
+        if not line or line.startswith('#'):
+            continue
+        if line.lower().startswith('sample'):
+            continue
+        cols   = re.split(r'[,\t]', line)
+        sample = cols[0].strip()
+        gff    = cols[1].strip() if len(cols) > 1 else ''
+        if not sample:
+            continue
+        if not gff or not os.path.exists(gff):
+            print(f"WARNING: GFF not found for {sample}: {gff}", file=sys.stderr)
+            continue
+        samples.append(sample)
+        sample_gffs[sample] = gff
 
-# for pangenome-wide annotation output
-seen_lines = set()
-annot_lines = []
+N = len(samples)
+print(f"Samples ({N}): {', '.join(samples)}", file=sys.stderr)
 
-n_lines      = 0
-n_skip_feat  = 0
-n_skip_nohit = 0
-n_genes      = 0
+# =============================================================================
+# Load segment PAV (multiinter output)
+# node_id → [pav_sample0, pav_sample1, ...]
+#
+# segment_pav_all.clean.bed columns:
+#   0: node_id  1: start  2: end  3: node_rank  4: n_assemblies
+#   5..5+N-1: per-sample PAV (0/1)
+# =============================================================================
+print("Loading segment PAV...", file=sys.stderr)
 
-print(f"Reading {args.raw}...", file=sys.stderr)
+node_pav = {}   # node_id → list of N ints (0/1)
 
-with open(args.raw) as fh:
-    # skip header if present
-    first = fh.readline()
-    if first.startswith('graph_chrom') or first.startswith('#'):
-        pass   # header consumed
-    else:
-        fh.seek(0)   # no header — rewind
+PAV_START = 5
+
+with open(args.segment_pav) as fh:
+    header = fh.readline().rstrip('\n').split('\t')
+
+    # find sample column indices
+    sample_cols = []
+    for s in samples:
+        try:
+            sample_cols.append(header.index(s))
+        except ValueError:
+            print(f"WARNING: {s} not in segment PAV header", file=sys.stderr)
+            sample_cols.append(-1)
 
     for line in fh:
-        ll = line.rstrip('\n').split('\t')
-
-        if len(ll) < EXPECTED_COLS:
+        c = line.rstrip('\n').split('\t')
+        if not c or c[0].startswith('#'):
             continue
+        node_id = c[0]
+        pav = []
+        for col in sample_cols:
+            try:
+                pav.append(int(c[col]) if col >= 0 and col < len(c) else 0)
+            except ValueError:
+                pav.append(0)
+        node_pav[node_id] = pav
 
-        # ---- GFF columns ----
-        gff_seqid   = ll[GFF_SEQID_COL]
-        feature_type = ll[GFF_FEAT_COL]
-        gff_start   = ll[GFF_START_COL]
-        gff_end     = ll[GFF_END_COL]
-        attributes  = ll[GFF_ATTR_COL]
+print(f"  {len(node_pav):,} nodes loaded", file=sys.stderr)
 
-        # skip no-hit rows from -loj
-        if gff_seqid in ('.', '-1') or feature_type in ('.', '-1'):
-            n_skip_nohit += 1
-            continue
+# =============================================================================
+# Load per-assembly nodes.bed into interval index
+# For each sample: chrom → sorted list of (q_start, q_end, node_id)
+# This lets us find which nodes overlap a gene in assembly coords
+# =============================================================================
+print("Loading nodes.bed files...", file=sys.stderr)
 
-        # only process the requested feature type
-        if feature_type != args.feature:
-            n_skip_feat += 1
-            continue
+# sample → chrom → sorted list of (q_start, q_end, node_id)
+node_intervals = {}
 
-        # ---- gene ID ----
-        gene_id = parse_attr(attributes, "ID")
-        if gene_id is None:
-            gene_id = parse_attr(attributes, "Name")
-        if gene_id is None:
-            gene_id = f"{gff_seqid}:{gff_start}-{gff_end}"
+for sample in samples:
+    nodes_bed = os.path.join(args.nodes_dir, f"{sample}.nodes.bed")
+    if not os.path.exists(nodes_bed):
+        print(f"  WARNING: {nodes_bed} not found", file=sys.stderr)
+        node_intervals[sample] = {}
+        continue
 
-        # strip common "gene:" prefix
-        gene_id = re.sub(r'^gene:', '', gene_id)
+    ivs = defaultdict(list)
+    with open(nodes_bed) as fh:
+        for line in fh:
+            if line.startswith('#'):
+                continue
+            c = line.rstrip('\n').split('\t')
+            if len(c) < 8:
+                continue
+            try:
+                chrom   = c[0]
+                q_start = int(c[1])
+                q_end   = int(c[2])
+                node_id = c[7]
+            except (ValueError, IndexError):
+                continue
+            # only include nodes that are in the segment PAV
+            if node_id in node_pav:
+                ivs[chrom].append((q_start, q_end, node_id))
 
-        # ---- segment PAV values for this segment row ----
-        try:
-            pav_vals = [int(ll[6 + i]) for i in range(N)]
-        except (ValueError, IndexError):
-            continue
+    # sort by start position for bisect lookup
+    for chrom in ivs:
+        ivs[chrom].sort(key=lambda x: x[0])
 
-        # MAX over all overlapping segments (same as wheat PDF)
-        for i, v in enumerate(pav_vals):
-            if v > gene_pav[gene_id][i]:
-                gene_pav[gene_id][i] = v
+    node_intervals[sample] = dict(ivs)
+    n_chroms = len(ivs)
+    n_nodes  = sum(len(v) for v in ivs.values())
+    print(f"  {sample}: {n_chroms} chroms, {n_nodes:,} node intervals",
+          file=sys.stderr)
 
-        # store gene metadata (first occurrence)
-        if gene_id not in gene_meta:
-            gene_meta[gene_id] = {
-                'seqid':      gff_seqid,
-                'source':     ll[GFF_SOURCE_COL],
-                'start':      gff_start,
-                'end':        gff_end,
-                'score':      ll[GFF_SCORE_COL],
-                'strand':     ll[GFF_STRAND_COL],
-                'phase':      ll[GFF_PHASE_COL],
-                'attributes': attributes,
-            }
+# =============================================================================
+# Process each assembly's GFF3
+# For each gene:
+#   find overlapping nodes in assembly coords
+#   for each node: covered_bp[sample] += overlap × node_pav[node][sample]
+#   coverage_frac[sample] = covered_bp[sample] / gene_length
+#   present[sample] = coverage_frac >= MIN_COV
+# =============================================================================
+print("Processing GFF3 files...", file=sys.stderr)
+
+# gene_covered_bp[gene_id][sample_idx] = covered bp
+gene_covered_bp = defaultdict(lambda: [0] * N)
+gene_length     = {}
+gene_meta       = {}
+seen_annot      = set()
+annot_lines     = []
+
+for asm_sample in samples:
+    gff_path = sample_gffs[asm_sample]
+    ivs      = node_intervals.get(asm_sample, {})
+    n_genes  = 0
+
+    with open(gff_path) as fh:
+        for line in fh:
+            if line.startswith('#'):
+                continue
+            c = line.rstrip('\n').split('\t')
+            if len(c) < 9 or c[2] != args.feature:
+                continue
+            try:
+                chrom   = c[0]
+                g_start = int(c[3]) - 1   # GFF3 1-based → 0-based
+                g_end   = int(c[4])
+            except ValueError:
+                continue
+
+            attrs   = c[8]
+            strand  = c[6]
+            gene_id = parse_attr(attrs, 'ID') or \
+                      parse_attr(attrs, 'Name') or \
+                      f"{chrom}:{g_start+1}-{g_end}"
+            gene_id = re.sub(r'^gene:', '', gene_id)
+
+            g_len = g_end - g_start
+            if gene_id not in gene_length:
+                gene_length[gene_id] = g_len
+
+            if gene_id not in gene_meta:
+                gene_meta[gene_id] = {
+                    'chrom':  chrom,
+                    'start':  str(g_start + 1),
+                    'end':    str(g_end),
+                    'source': c[1],
+                    'strand': strand,
+                    'attrs':  attrs,
+                }
+
+            # find overlapping nodes via bisect
+            chrom_ivs = ivs.get(chrom, [])
+            if not chrom_ivs:
+                continue
+
+            starts = [iv[0] for iv in chrom_ivs]
+            idx    = bisect.bisect_left(starts, g_start)
+
+            found = []
+            i = idx
+            while i < len(chrom_ivs) and chrom_ivs[i][0] < g_end:
+                if chrom_ivs[i][1] > g_start:
+                    found.append(chrom_ivs[i])
+                i += 1
+            i = idx - 1
+            while i >= 0:
+                if chrom_ivs[i][1] <= g_start:
+                    break
+                found.append(chrom_ivs[i])
+                i -= 1
+
+            if not found:
+                continue
+
             n_genes += 1
 
-        # collect for pangenome annotation (deduplicated)
-        annot_key = '\t'.join([
-            gff_seqid, ll[GFF_SOURCE_COL], feature_type,
-            gff_start, gff_end, ll[GFF_SCORE_COL],
-            ll[GFF_STRAND_COL], ll[GFF_PHASE_COL], attributes
-        ])
-        if annot_key not in seen_lines:
-            seen_lines.add(annot_key)
-            annot_lines.append(annot_key)
+            # for each overlapping node: accumulate covered bp per assembly
+            for q_start, q_end, node_id in found:
+                pav = node_pav.get(node_id)
+                if pav is None:
+                    continue
 
-        n_lines += 1
-        if n_lines % 500000 == 0:
-            print(f"  {n_lines:,} lines...", file=sys.stderr, end='\r')
+                # actual overlap with gene in assembly coords
+                ov_start = max(q_start, g_start)
+                ov_end   = min(q_end,   g_end)
+                ov_bp    = max(0, ov_end - ov_start)
 
-print(f"\n  {n_lines:,} lines processed", file=sys.stderr)
-print(f"  {n_skip_nohit:,} no-hit rows skipped", file=sys.stderr)
-print(f"  {n_skip_feat:,} wrong feature type skipped", file=sys.stderr)
-print(f"  {n_genes:,} unique genes", file=sys.stderr)
+                if ov_bp == 0:
+                    continue
 
+                # add covered bp for each assembly that has this node
+                for i, v in enumerate(pav):
+                    if v > 0:
+                        gene_covered_bp[gene_id][i] += ov_bp
 
-# ============================================================
+            # collect annotation
+            annot_key = '\t'.join(c)
+            if annot_key not in seen_annot:
+                seen_annot.add(annot_key)
+                annot_lines.append(annot_key)
+
+    print(f"  {asm_sample}: {n_genes:,} {args.feature} features processed",
+          file=sys.stderr)
+
+print(f"  {len(gene_meta):,} unique genes total", file=sys.stderr)
+
+# =============================================================================
 # Write gene PAV table
-# ============================================================
+# =============================================================================
 print(f"Writing gene PAV → {args.out}", file=sys.stderr)
 
-# count summary
-core       = 0
-accessory  = 0
-unique_    = 0
-absent_all = 0
+core = acc = uniq = absent = 0
 
 with open(args.out, 'w') as out:
     header = ['GeneID', 'AnnotSeqID', 'AnnotStart', 'AnnotEnd',
-              'n_assemblies', 'category'] + SAMPLES
+              'gene_length', 'n_assemblies', 'category'] + \
+             [f"{s}_cov_frac" for s in samples] + samples
     out.write('\t'.join(header) + '\n')
 
-    for gene_id in sorted(gene_pav):
-        meta    = gene_meta[gene_id]
-        pav     = gene_pav[gene_id]
-        n_pres  = sum(pav)
+    for gene_id in sorted(gene_meta):
+        meta  = gene_meta[gene_id]
+        g_len = gene_length.get(gene_id, 0)
+        cov   = gene_covered_bp[gene_id]
 
-        if n_pres == N:
-            category = 'core'
-            core += 1
-        elif n_pres == 0:
-            category = 'absent'
-            absent_all += 1
-        elif n_pres == 1:
-            category = 'unique'
-            unique_ += 1
-        else:
-            category = 'accessory'
-            accessory += 1
+        cov_fracs = []
+        pav       = []
+        for bp in cov:
+            frac = bp / g_len if g_len > 0 else 0.0
+            # cap at 1.0 (can exceed due to novel insertions)
+            frac = min(frac, 1.0)
+            cov_fracs.append(round(frac, 4))
+            pav.append(1 if frac >= MIN_COV else 0)
 
-        row = [
-            gene_id,
-            meta['seqid'],
-            meta['start'],
-            meta['end'],
-            str(n_pres),
-            category,
-        ] + [str(v) for v in pav]
+        n_pres = sum(pav)
+        if   n_pres == N: cat = 'core';      core   += 1
+        elif n_pres == 0: cat = 'absent';    absent += 1
+        elif n_pres == 1: cat = 'unique';    uniq   += 1
+        else:             cat = 'accessory'; acc    += 1
 
-        out.write('\t'.join(row) + '\n')
+        out.write('\t'.join([
+            gene_id, meta['chrom'], meta['start'], meta['end'],
+            str(g_len), str(n_pres), cat
+        ] + [str(f) for f in cov_fracs]
+          + [str(v) for v in pav]) + '\n')
 
-print(f"  {len(gene_pav):,} genes written", file=sys.stderr)
-print(f"  Core      (in all {N}):   {core:,}", file=sys.stderr)
-print(f"  Accessory (in 2-{N-1}):   {accessory:,}", file=sys.stderr)
-print(f"  Unique    (in 1 only): {unique_:,}", file=sys.stderr)
-print(f"  Absent    (in none):   {absent_all:,}", file=sys.stderr)
+print(f"  {len(gene_meta):,} genes written", file=sys.stderr)
+print(f"  Core:      {core:,} ({100*core/max(len(gene_meta),1):.1f}%)",
+      file=sys.stderr)
+print(f"  Accessory: {acc:,}  ({100*acc/max(len(gene_meta),1):.1f}%)",
+      file=sys.stderr)
+print(f"  Unique:    {uniq:,} ({100*uniq/max(len(gene_meta),1):.1f}%)",
+      file=sys.stderr)
+print(f"  Absent:    {absent:,} ({100*absent/max(len(gene_meta),1):.1f}%)",
+      file=sys.stderr)
 
-
-# ============================================================
-# Write pangenome-wide annotation GFF3 (optional)
-# Deduplicated union of all gene annotations that overlap
-# at least one segment in the graph
-# Analogous to wheat PDF's wheat_pangenome_annotation.gff3
-# ============================================================
+# =============================================================================
+# Write pangenome-wide annotation GFF3
+# =============================================================================
 if args.out_gff:
-    print(f"Writing pangenome annotation GFF3 → {args.out_gff}", file=sys.stderr)
+    print(f"Writing pangenome GFF3 → {args.out_gff}", file=sys.stderr)
     with open(args.out_gff, 'w') as out:
         out.write("##gff-version 3\n")
         out.write(f"# PanAnnoGraph pangenome-wide annotation\n")
         out.write(f"# feature: {args.feature}\n")
-        out.write(f"# samples: {', '.join(SAMPLES)}\n")
+        out.write(f"# min_coverage: {MIN_COV}\n")
+        out.write(f"# samples: {', '.join(samples)}\n")
         for line in annot_lines:
             out.write(line + '\n')
-    print(f"  {len(annot_lines):,} unique annotation records written", file=sys.stderr)
+    print(f"  {len(annot_lines):,} records written", file=sys.stderr)
 
 print("Done.", file=sys.stderr)
