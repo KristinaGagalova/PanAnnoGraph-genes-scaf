@@ -1,5 +1,7 @@
 # 🌿 PanAnnoGraph
 
+![PanAnnoLogo](img/panannograph_logo_final.svg)
+
 **Graph-guided projection of multi-assembly gene annotations to a common reference space for pangenome core/accessory classification**
 
 PanAnnoGraph is a pipeline for projecting and merging gene annotations across multiple assemblies in a pangenome graph context. It works directly from standard [Minigraph-Cactus](https://github.com/ComparativeGenomicsToolkit/cactus) output without any remapping step, using the graph node coordinate system as a bridge between assembly-native annotations and a common reference space.
